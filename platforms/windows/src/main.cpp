@@ -264,7 +264,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPSTR cmdLine, int nSho
     // "Chạy với quyền quản trị" is on but this start has no rights (Start menu, `gonhanh start`, a
     // Run entry): hand over to the startup task, which starts GoNhanh elevated with no prompt.
     // Not when the task itself started us: a standard user's highest run level isn't elevated.
-    if (settings.runElevated && !gonhanh::IsProcessElevated() && !gonhanh::IsStartedByTask(commandLine)) {
+    if (settings.runElevated && !gonhanh::IsProcessElevated() && !gonhanh::IsStartedByTask(commandLine) &&
+        !gonhanh::IsTestMode()) {
         if (instanceMutex) CloseHandle(instanceMutex);  // The elevated instance takes it over
         if (gonhanh::RunElevatedTask()) return 0;
         instanceMutex = CreateMutexW(nullptr, FALSE, L"Local\\GoNhanh.SingleInstance");
@@ -351,7 +352,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPSTR cmdLine, int nSho
         MessageBoxW(NULL, L"Failed to install keyboard hook", L"Error", MB_ICONERROR);
         return 1;
     }
-    hook.SetNotifyWindow(hwnd);  // Ctrl+Space -> WM_TOGGLE_IME
+    hook.SetNotifyWindow(hwnd);  // Toggle hotkey -> WM_TOGGLE_IME
+    hook.SetHotkey(settings.toggleHotkey);
 
     // Create system tray icon
     auto& tray = gonhanh::SystemTray::Instance();
