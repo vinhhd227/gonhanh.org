@@ -1,4 +1,5 @@
 #include "autostart.h"
+#include "utils.h"
 
 #include <windows.h>
 #include <sddl.h>
@@ -318,14 +319,30 @@ void SetStartup(bool autoStart, bool elevated) {
                 want = requested;
                 if (want == applied) {
                     working = false;
-                    return;
+                    break;
                 }
             }
             Apply((want & 1) != 0, (want & 2) != 0);
             std::lock_guard<std::mutex> guard(lock);
             applied = want;
         }
+        // At startup this runs after main's trim: give back what Task Scheduler's COM used
+        TrimWorkingSet();
     }).detach();
+}
+
+bool RemoveStartup() {
+    std::wstring exe = ExePath();
+    SetRunEntry(false, exe);
+    std::wstring sid, account;
+    if (!CurrentUser(&sid, &account)) return false;
+    // Test mode never touches the user's task: report success as if there was none
+    if (IsTestMode()) return true;
+    const std::wstring name = TaskName(sid);
+    return WithTaskScheduler([&](ITaskService*, ITaskFolder* root) {
+        HRESULT hr = root->DeleteTask(Bstr(name), 0);
+        return SUCCEEDED(hr) || hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    });
 }
 
 bool IsProcessElevated() {
