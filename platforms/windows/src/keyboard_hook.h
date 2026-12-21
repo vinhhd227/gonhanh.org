@@ -57,6 +57,7 @@ private:
         std::vector<uint32_t> chars;
         InjectionMethod method = InjectionMethod::Fast;
         InjectionTiming timing;
+        bool prefixOutsidePageOnly = false;  // DetectionResult's
         uint32_t generation = 0;  // Dropped when it no longer matches generation_
         // Key replay
         KBDLLHOOKSTRUCT key = {};
@@ -94,8 +95,8 @@ public:
     void SetEnabled(bool enabled);
     // Window that receives WM_TOGGLE_IME when the toggle hotkey is pressed
     void SetNotifyWindow(HWND hwnd) { notifyHwnd_ = hwnd; }
-    // Toggle hotkey (hotkey.h encoding), set from the UI thread
-    void SetHotkey(uint32_t hotkey) { hotkey_.store(hotkey, std::memory_order_relaxed); }
+    // Toggle hotkey (hotkey.h encoding), set from the UI thread (the one that installed the hook)
+    void SetHotkey(uint32_t hotkey);
     // Settings records a new hotkey: the next key combination is swallowed and posted to `hwnd`
     // as WM_HOTKEY_RECORDED (wParam = combination, 0 = cancelled with Esc)
     void StartRecording(HWND hwnd);
@@ -108,19 +109,26 @@ private:
     KeyboardHook& operator=(const KeyboardHook&) = delete;
 
     static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam);
+    // Only while a modifier-only hotkey is set: a click or wheel turn between pressing and
+    // releasing its modifiers (Ctrl+Shift+click) is not a toggle
+    static LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam);
     void TrackModifiers(const KBDLLHOOKSTRUCT& kb, bool keyDown);
+    static uint8_t ModifierBit(DWORD vk);  // kLShift..kRWin, 0 for other keys
     uint32_t CurrentMods() const;  // hotkey::kCtrl | kAlt | kShift | kWin
     void RecordKey(HWND target, DWORD vk, bool keyDown, bool isModifier, uint32_t mods);
     void PostToggle();
 
     HHOOK hook_ = nullptr;
+    HHOOK mouseHook_ = nullptr;
     HWND notifyHwnd_ = nullptr;
     std::atomic<uint32_t> hotkey_{hotkey::kDefault};
     std::atomic<HWND> recordHwnd_{nullptr};
-    uint32_t recordPeak_ = 0;  // Modifiers held together while recording
-    // Modifier-only hotkey: modifiers pressed together since all were up, and whether any
-    // other key was pressed meanwhile
-    uint32_t tapPeak_ = 0;
+    uint32_t recordPeak_ = 0;  // Largest set of modifiers held together while recording
+    // Modifier keys (bits as in modifiers_) already down when recording began: their key-down
+    // reached the app, so their key-up must too, or Windows keeps them pressed
+    uint8_t recordHeld_ = 0;
+    // Modifier-only hotkey: no other key, click or modifier outside the chord since all
+    // modifiers were up
     bool tapClean_ = false;
     bool enabled_ = true;
     bool processing_ = false;

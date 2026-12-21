@@ -13,7 +13,8 @@ enum class InjectionMethod : uint8_t {
     // Browsers (as on macOS): an address bar's inline autocomplete keeps the suggestion selected
     // after the caret, so the first Backspace only removes the suggestion and a letter is left
     // over ("Tungf" → "Tuùng"). Typing U+202F first replaces the suggestion; one more Backspace
-    // then removes it along with the replaced letters.
+    // then removes it along with the replaced letters. Outside web pages only: a full maxlength
+    // field would reject the char and the extra Backspace would delete a real letter.
     EmptyCharPrefix = 3
 };
 
@@ -29,6 +30,9 @@ struct DetectionResult {
     InjectionMethod method = InjectionMethod::Fast;
     InjectionTiming timing;
     DWORD timestamp = 0;  // GetTickCount() for TTL
+    // EmptyCharPrefix in an app that draws its UI and pages in one window (Firefox): the sender
+    // asks FocusInWebPageWithin() before each prefix and leaves it out inside a page
+    bool prefixOutsidePageOnly = false;
 
     DetectionResult() = default;
     DetectionResult(InjectionMethod m, uint32_t bs, uint32_t wait, uint32_t text)
@@ -55,6 +59,16 @@ public:
 
     // Clear detection cache (called on app switch)
     void ClearDetectionCache();
+
+    // Whether the keyboard focus is inside a web page (an accessibility "document") rather than
+    // the browser's own UI such as the address bar. Asks the foreground app over MSAA and may block
+    // as long as it does: call it with COM initialized, through FocusInWebPageWithin. Unknown
+    // counts as a page.
+    static bool FocusInWebPage();
+    // FocusInWebPage on a thread of its own, waiting at most `timeoutMs`: a browser that stops
+    // responding must not hold up the injector's worker (and every key queued behind it). Too slow,
+    // or an earlier query still stuck: counts as a page.
+    static bool FocusInWebPageWithin(DWORD timeoutMs);
 
 private:
     AppCompat() = default;

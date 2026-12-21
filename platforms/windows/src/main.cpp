@@ -183,6 +183,14 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
+        case WM_ENDSESSION:
+            // Signing out: the process ends once this returns, maybe with a startup change unwritten
+            if (wParam) {
+                gonhanh::FinishStartupChanges(4000);
+                gonhanh::UpdateInstaller::Instance().WaitForSwap(4000);
+            }
+            return 0;
+
         case WM_DESTROY:
             PostQuitMessage(0);
             return 0;
@@ -207,9 +215,36 @@ static void ReplaceRunningInstance(DWORD pid) {
     }
 }
 
+// The process `pid` belongs to another user than this one. A token we may not read is another
+// user's (a user can always read their own); a process that is already gone is not.
+static bool OwnedByOtherUser(DWORD pid) {
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return GetLastError() == ERROR_ACCESS_DENIED;
+    bool other = true;
+    HANDLE theirs = nullptr;
+    HANDLE ours = nullptr;
+    alignas(TOKEN_USER) BYTE theirUser[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    alignas(TOKEN_USER) BYTE ourUser[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    DWORD size = 0;
+    if (OpenProcessToken(process, TOKEN_QUERY, &theirs) && OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &ours) &&
+        GetTokenInformation(theirs, TokenUser, theirUser, sizeof(theirUser), &size) &&
+        GetTokenInformation(ours, TokenUser, ourUser, sizeof(ourUser), &size)) {
+        other = !EqualSid(reinterpret_cast<TOKEN_USER*>(theirUser)->User.Sid,
+                          reinterpret_cast<TOKEN_USER*>(ourUser)->User.Sid);
+    }
+    if (theirs) CloseHandle(theirs);
+    if (ours) CloseHandle(ours);
+    CloseHandle(process);
+    return other;
+}
+
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
+    const wchar_t* commandLine = GetCommandLineW();
+    // Whole arguments only: the exe's own path may contain text like "--uninstall"
+    const std::vector<std::wstring> args = gonhanh::CommandLineArgs(commandLine);
+
     // The update check's helper copy (FetchLatestRelease): fetch, print, exit. Nothing else.
-    if (wcsstr(GetCommandLineW(), L"--fetch-release")) {
+    if (gonhanh::HasArg(args, L"--fetch-release")) {
         return gonhanh::RunFetchRelease();
     }
 #ifdef GONHANH_DEBUG_CONSOLE
@@ -219,21 +254,25 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPSTR cmdLine, int nSho
     console.Log(L"[STARTUP] GoNhanh starting...");
 #endif
 
-    const wchar_t* commandLine = GetCommandLineW();
-
     // Switching to administrator rights (Settings → "Chạy với quyền quản trị"): this elevated
     // copy was started with --elevate=<pid> of the running normal instance. Close that one, then
     // carry on as the only instance.
-    if (const wchar_t* arg = wcsstr(commandLine, L"--elevate=")) {
-        ReplaceRunningInstance(wcstoul(arg + 10, nullptr, 10));
+    if (const wchar_t* pid = gonhanh::ArgValue(args, L"--elevate=")) {
+        const DWORD running = wcstoul(pid, nullptr, 10);
+        // UAC ran this copy as another account: its HKCU and startup task are not the user's.
+        // The running instance reports it in Settings.
+        if (OwnedByOtherUser(running)) return static_cast<int>(gonhanh::kExitElevatedOtherAccount);
+        ReplaceRunningInstance(running);
     }
     // Same after an update: the new version (this process) closes the one that installed it
-    if (const wchar_t* arg = wcsstr(commandLine, L"--replace=")) {
-        ReplaceRunningInstance(wcstoul(arg + 10, nullptr, 10));
+    if (const wchar_t* pid = gonhanh::ArgValue(args, L"--replace=")) {
+        ReplaceRunningInstance(wcstoul(pid, nullptr, 10));
     }
     // `gonhanh uninstall` while GoNhanh isn't running: do it without starting the app
-    if (wcsstr(commandLine, L"--uninstall")) {
-        return gonhanh::UninstallGoNhanh(false, nullptr) ? 0 : 3;
+    if (gonhanh::HasArg(args, L"--uninstall")) {
+        const int code = gonhanh::UninstallGoNhanh(false, nullptr) ? 0 : 3;
+        gonhanh::FinishUninstall();
+        return code;
     }
     // Files an update renamed to *.old while they were in use
     gonhanh::CleanupUpdateLeftovers();
@@ -413,7 +452,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPSTR cmdLine, int nSho
         gonhanh::SetStartup(settings.autoStart, settings.runElevated);
     }
     // Start menu shortcut: created on the first run, repointed if GoNhanh moved
-    if (settings.startMenu) gonhanh::SyncStartMenuShortcut(true);
+    // (full check, also recorded so the first Settings::Save doesn't read the shortcut again)
+    if (settings.startMenu) gonhanh::SyncStartMenuShortcut(true, true);
 
     // Startup work (registry, icons, engine init) is done; give those pages back while idle
     gonhanh::TrimWorkingSet();
@@ -437,8 +477,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPSTR cmdLine, int nSho
     tray.Destroy();
     hook.Uninstall();
     ime_clear_all();
+    gonhanh::FinishStartupChanges(10000);  // Autostart turned off just before quitting
+    gonhanh::UpdateInstaller::Instance().WaitForSwap(30000);  // Quit while an update swaps files
 
     gonhanh::LogInfo(L"GoNhanh shut down successfully");
+    gonhanh::FinishUninstall();  // After Gỡ cài đặt or `gonhanh uninstall`: delete the files now
 
     return 0;
 }

@@ -6,6 +6,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace gonhanh {
 
@@ -52,6 +53,9 @@ public:
     State GetState() const { return state_.load(); }
     int Progress() const { return progress_.load(); }  // 0-100 while downloading
     std::wstring Error() const;
+    // Exit or sign-out: waits (up to `timeoutMs`) while files are being swapped, so quitting
+    // can't stop the update between renaming GoNhanh.exe and copying the new one (or rolling back)
+    void WaitForSwap(unsigned long timeoutMs);
 
 private:
     UpdateInstaller() = default;
@@ -64,9 +68,19 @@ private:
     mutable std::mutex mutex_;
     std::wstring error_;
     std::thread worker_;
+    std::timed_mutex swapLock_;  // Held by the worker from the swap until the new version starts
 };
 
-// Deletes the *.old files an update left next to the exe (they were in use until now)
+// The README.txt at `path` is GoNhanh's (starts with its title "Gõ Nhanh"): in a shared folder
+// a README.txt of something else must be left alone
+bool IsGoNhanhReadme(const std::wstring& path);
+
+// The *.old files the last update renamed (they were in use), as recorded by the update. Entries
+// that are not an update backup of a packaged file in this app's folder are dropped (the list is
+// in HKCU, which non-elevated programs can write, and GoNhanh may run elevated).
+// Only these are deleted: never other *.old files that happen to be in the folder.
+std::vector<std::wstring> UpdateLeftoverFiles();
+// Deletes them (those still in use stay listed for the next start)
 void CleanupUpdateLeftovers();
 
 }  // namespace gonhanh

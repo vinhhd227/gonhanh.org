@@ -1,6 +1,8 @@
 #include "update_installer.h"
+#include "autostart.h"  // IsTestMode, IsProcessElevated
 #include "resource.h"
 #include <bcrypt.h>
+#include <sddl.h>
 #include <winhttp.h>
 #include <algorithm>
 #include <vector>
@@ -10,11 +12,6 @@ namespace gonhanh {
 namespace {
 
 constexpr size_t kMaxPackage = 64 * 1024 * 1024;  // The zip is ~1 MB; anything near this is wrong
-
-bool IsTestMode() {
-    wchar_t value[4] = {};
-    return GetEnvironmentVariableW(L"GONHANH_TEST_INPUT", value, 4) > 0 && value[0] == L'1';
-}
 
 std::wstring ExePath() {
     wchar_t path[MAX_PATH];
@@ -68,7 +65,15 @@ std::string Sha256Hex(const std::string& data) {
     return hex;
 }
 
+// Deletes a folder we created. Never follows a junction or symbolic link (only the link itself
+// goes): run elevated, following one planted by another program would delete what it points to.
 void DeleteTree(const std::wstring& dir) {
+    DWORD attr = GetFileAttributesW(dir.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) return;
+    if (attr & FILE_ATTRIBUTE_REPARSE_POINT) {
+        RemoveDirectoryW(dir.c_str());
+        return;
+    }
     WIN32_FIND_DATAW fd;
     HANDLE find = FindFirstFileW((dir + L"\\*").c_str(), &fd);
     if (find != INVALID_HANDLE_VALUE) {
@@ -76,7 +81,13 @@ void DeleteTree(const std::wstring& dir) {
             std::wstring name = fd.cFileName;
             if (name == L"." || name == L"..") continue;
             std::wstring path = dir + L"\\" + name;
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                    RemoveDirectoryW(path.c_str());
+                } else {
+                    DeleteFileW(path.c_str());
+                }
+            } else if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 DeleteTree(path);
             } else {
                 SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
@@ -105,6 +116,57 @@ void ListFiles(const std::wstring& root, const std::wstring& rel, std::vector<st
         }
     } while (FindNextFileW(find, &fd));
     FindClose(find);
+}
+
+// The *.old files the last update renamed while they were in use: HKCU\Software\GoNhanh\
+// UpdateLeftovers (REG_MULTI_SZ of full paths). Only these are ever deleted, never other *.old
+// files that may sit in the folder.
+constexpr wchar_t kSettingsKey[] = L"Software\\GoNhanh";
+constexpr wchar_t kLeftoversValue[] = L"UpdateLeftovers";
+
+void WriteLeftovers(const std::vector<std::wstring>& paths) {
+    if (paths.empty()) {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, kSettingsKey, kLeftoversValue);
+        return;
+    }
+    std::wstring multi;
+    for (const auto& p : paths) multi += p + L'\0';
+    multi += L'\0';
+    RegSetKeyValueW(HKEY_CURRENT_USER, kSettingsKey, kLeftoversValue, REG_MULTI_SZ, multi.data(),
+                    static_cast<DWORD>(multi.size() * sizeof(wchar_t)));
+}
+
+// A new, empty folder in %TEMP% for unpacking, "" on failure. Its name is random and it must not
+// exist yet: a predictable path could be pre-created by another program (as a junction to a
+// system folder, or with files to swap in). When GoNhanh runs elevated, only Administrators and
+// SYSTEM may touch it, so a program without those rights can't replace the files being installed.
+std::wstring CreateWorkspace() {
+    wchar_t temp[MAX_PATH];
+    DWORD n = GetTempPathW(MAX_PATH, temp);
+    if (n == 0 || n >= MAX_PATH) return {};
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, FALSE };
+    if (IsProcessElevated() &&
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)", SDDL_REVISION_1,
+                                                             &sd, nullptr)) {
+        sa.lpSecurityDescriptor = sd;
+    }
+    std::wstring result;
+    for (int attempt = 0; attempt < 5 && result.empty(); ++attempt) {
+        unsigned char random[8] = {};
+        if (!BCRYPT_SUCCESS(BCryptGenRandom(nullptr, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG))) break;
+        static const wchar_t* digits = L"0123456789abcdef";
+        std::wstring name = L"GoNhanh-update-";
+        for (unsigned char b : random) {
+            name += digits[b >> 4];
+            name += digits[b & 15];
+        }
+        std::wstring path = std::wstring(temp) + name;
+        // Fails if anything (folder, junction) already has the name: then try another
+        if (CreateDirectoryW(path.c_str(), sa.lpSecurityDescriptor ? &sa : nullptr)) result = path;
+    }
+    if (sd) LocalFree(sd);
+    return result;
 }
 
 bool RunAndWait(std::wstring commandLine, DWORD timeoutMs) {
@@ -353,6 +415,10 @@ UpdateInstaller::~UpdateInstaller() {
     if (worker_.joinable()) worker_.detach();  // Process exit: nothing to wait for
 }
 
+void UpdateInstaller::WaitForSwap(unsigned long timeoutMs) {
+    if (swapLock_.try_lock_for(std::chrono::milliseconds(timeoutMs))) swapLock_.unlock();
+}
+
 std::wstring UpdateInstaller::Error() const {
     std::lock_guard<std::mutex> guard(mutex_);
     return error_;
@@ -392,11 +458,8 @@ void UpdateInstaller::Run(ReleaseAsset asset, HWND notify) {
     state_.store(State::Installing);
 
     // 2. Unpack into a fresh temporary folder with Windows' own tar (Windows 10 1803+)
-    wchar_t temp[MAX_PATH];
-    GetTempPathW(MAX_PATH, temp);
-    std::wstring work = std::wstring(temp) + L"GoNhanh-update-" + std::to_wstring(GetCurrentProcessId());
-    DeleteTree(work);
-    CreateDirectoryW(work.c_str(), nullptr);
+    std::wstring work = CreateWorkspace();
+    if (work.empty()) return finish(Fail(L"không tạo được thư mục tạm"));
     std::wstring zipPath = work + L"\\package.zip";
     std::wstring unpacked = work + L"\\files";
     CreateDirectoryW(unpacked.c_str(), nullptr);
@@ -435,6 +498,7 @@ void UpdateInstaller::Run(ReleaseAsset asset, HWND notify) {
     }
 
     // 3. Swap the files: rename what is there to *.old (also the running exe), copy the new ones
+    std::lock_guard<std::timed_mutex> swapping(swapLock_);  // Quitting waits for this (WaitForSwap)
     const std::wstring self = ExePath();
     const std::wstring appDir = DirOf(self);
     std::vector<std::wstring> files;
@@ -447,6 +511,14 @@ void UpdateInstaller::Run(ReleaseAsset asset, HWND notify) {
             if (!it->backup.empty()) MoveFileExW(it->backup.c_str(), it->target.c_str(), MOVEFILE_REPLACE_EXISTING);
         }
     };
+    // *.old files an earlier update made and couldn't delete yet: the only ones this may replace
+    const std::vector<std::wstring> ourLeftovers = UpdateLeftoverFiles();
+    auto isOurLeftover = [&](const std::wstring& path) {
+        for (const auto& p : ourLeftovers) {
+            if (_wcsicmp(p.c_str(), path.c_str()) == 0) return true;
+        }
+        return false;
+    };
     bool swapped = !self.empty();
     for (const auto& rel : files) {
         if (!swapped) break;
@@ -455,9 +527,16 @@ void UpdateInstaller::Run(ReleaseAsset asset, HWND notify) {
         CreateDirectoryW(DirOf(target).c_str(), nullptr);
         Swap swap{ target, L"" };
         if (FileExists(target)) {
+            // In a shared folder a README.txt may be someone else's: keep it, skip the package's
+            if (_wcsicmp(rel.c_str(), L"README.txt") == 0 && !IsGoNhanhReadme(target)) continue;
+            // Back up under a name no other file uses: never delete or overwrite a file this
+            // update doesn't own (a user's README.txt.old in Downloads)
             swap.backup = target + L".old";
-            DeleteFileW(swap.backup.c_str());  // From an earlier update
-            if (!MoveFileExW(target.c_str(), swap.backup.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            if (FileExists(swap.backup) && isOurLeftover(swap.backup)) DeleteFileW(swap.backup.c_str());
+            for (int n = 1; FileExists(swap.backup) && n < 100; ++n) {
+                swap.backup = target + L"." + std::to_wstring(n) + L".old";
+            }
+            if (FileExists(swap.backup) || !MoveFileExW(target.c_str(), swap.backup.c_str(), 0)) {
                 swapped = false;
                 break;
             }
@@ -470,6 +549,12 @@ void UpdateInstaller::Run(ReleaseAsset asset, HWND notify) {
         rollback();
         return finish(Fail(L"không ghi được vào thư mục của Gõ Nhanh"));
     }
+    // The new version deletes exactly these when it starts (CleanupUpdateLeftovers)
+    std::vector<std::wstring> backups;
+    for (const auto& swap : done) {
+        if (!swap.backup.empty()) backups.push_back(swap.backup);
+    }
+    WriteLeftovers(backups);
 
     // 4. Start the new version; it closes this instance (see --replace in WinMain)
     std::wstring commandLine = L"\"" + self + L"\" --replace=" + std::to_wstring(GetCurrentProcessId());
@@ -478,6 +563,7 @@ void UpdateInstaller::Run(ReleaseAsset asset, HWND notify) {
     if (!CreateProcessW(self.c_str(), commandLine.data(), nullptr, nullptr, FALSE, 0, nullptr, appDir.c_str(), &si,
                         &pi)) {
         rollback();
+        WriteLeftovers({});
         return finish(Fail(L"không khởi động được bản mới"));
     }
     CloseHandle(pi.hThread);
@@ -486,18 +572,98 @@ void UpdateInstaller::Run(ReleaseAsset asset, HWND notify) {
     finish(true);
 }
 
-void CleanupUpdateLeftovers() {
-    std::wstring dir = DirOf(ExePath());
-    if (dir.empty()) return;
-    for (const std::wstring& folder : { dir, dir + L"\\bin" }) {
-        WIN32_FIND_DATAW fd;
-        HANDLE find = FindFirstFileW((folder + L"\\*.old").c_str(), &fd);
-        if (find == INVALID_HANDLE_VALUE) continue;
-        do {
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) DeleteFileW((folder + L"\\" + fd.cFileName).c_str());
-        } while (FindNextFileW(find, &fd));
-        FindClose(find);
+bool IsGoNhanhReadme(const std::wstring& path) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    char head[16] = {};
+    DWORD read = 0;
+    ReadFile(file, head, sizeof(head), &read, nullptr);
+    CloseHandle(file);
+    const char title[] = "G\xC3\xB5 Nhanh";  // UTF-8
+    const char* text = head;
+    if (read >= 3 && memcmp(head, "\xEF\xBB\xBF", 3) == 0) {  // BOM, if an editor added one
+        text += 3;
+        read -= 3;
     }
+    return read >= sizeof(title) - 1 && memcmp(text, title, sizeof(title) - 1) == 0;
+}
+
+namespace {
+
+// HKCU is writable by every program the user runs, including ones without administrator rights,
+// while GoNhanh may run elevated: a listed path is acted on only if it is the backup an update
+// makes of a packaged file, in this app's folder. That is <app>\<exe name>.old, <app>\README.txt.old
+// or <app>\bin\gonhanh.exe.old, with an optional number before ".old" (README.txt.2.old).
+bool IsUpdateBackupPath(const std::wstring& path) {
+    wchar_t full[MAX_PATH];
+    DWORD n = GetFullPathNameW(path.c_str(), MAX_PATH, full, nullptr);  // Resolves "..", "."
+    if (n == 0 || n >= MAX_PATH) return false;
+    const std::wstring file(full, n);
+    const std::wstring dir = DirOf(file);
+    const std::wstring name = file.substr(dir.size() + 1);
+    const std::wstring exe = ExePath();
+    const std::wstring appDir = DirOf(exe);
+    if (appDir.empty() || dir.empty()) return false;
+
+    std::vector<std::wstring> bases;
+    if (_wcsicmp(dir.c_str(), appDir.c_str()) == 0) {
+        bases = { exe.substr(appDir.size() + 1), L"README.txt" };
+    } else if (_wcsicmp(dir.c_str(), (appDir + L"\\bin").c_str()) == 0) {
+        bases = { L"gonhanh.exe" };
+    } else {
+        return false;
+    }
+    const std::wstring suffix = L".old";
+    if (name.size() <= suffix.size() || _wcsicmp(name.c_str() + name.size() - suffix.size(), suffix.c_str()) != 0) {
+        return false;
+    }
+    const std::wstring stem = name.substr(0, name.size() - suffix.size());  // README.txt or README.txt.2
+    for (const auto& base : bases) {
+        if (_wcsicmp(stem.c_str(), base.c_str()) == 0) return true;
+        if (stem.size() > base.size() + 1 && _wcsnicmp(stem.c_str(), base.c_str(), base.size()) == 0 &&
+            stem[base.size()] == L'.') {
+            std::wstring number = stem.substr(base.size() + 1);
+            if (number.size() <= 3 &&
+                std::all_of(number.begin(), number.end(), [](wchar_t c) { return c >= L'0' && c <= L'9'; })) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+std::vector<std::wstring> UpdateLeftoverFiles() {
+    std::vector<std::wstring> paths;
+    DWORD bytes = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, kLeftoversValue, RRF_RT_REG_MULTI_SZ, nullptr, nullptr,
+                     &bytes) != ERROR_SUCCESS ||
+        bytes == 0) {
+        return paths;
+    }
+    std::wstring buf(bytes / sizeof(wchar_t) + 1, L'\0');
+    if (RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, kLeftoversValue, RRF_RT_REG_MULTI_SZ, nullptr, buf.data(),
+                     &bytes) != ERROR_SUCCESS) {
+        return paths;
+    }
+    for (const wchar_t* p = buf.c_str(); *p; p += wcslen(p) + 1) {
+        if (IsUpdateBackupPath(p)) paths.emplace_back(p);  // Anything else is ignored, never deleted
+    }
+    return paths;
+}
+
+void CleanupUpdateLeftovers() {
+    std::vector<std::wstring> paths = UpdateLeftoverFiles();
+    if (paths.empty()) return;
+    std::vector<std::wstring> stillThere;  // Still in use (e.g. the previous version not gone yet)
+    for (const auto& path : paths) {
+        if (!DeleteFileW(path.c_str())) {
+            DWORD error = GetLastError();
+            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) stillThere.push_back(path);
+        }
+    }
+    WriteLeftovers(stillThere);
 }
 
 }  // namespace gonhanh

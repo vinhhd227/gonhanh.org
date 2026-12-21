@@ -19,12 +19,21 @@ namespace gonhanh {
 // differs, and a state already requested in this process is not applied again.
 void SetStartup(bool autoStart, bool elevated);
 
+// Exit or sign-out: waits (up to `timeoutMs`) until the worker has written the last requested
+// state, so autostart turned off right before quitting still removes the task
+void FinishStartupChanges(unsigned long timeoutMs);
+
 // Uninstall: deletes the startup task and the Run entry now (not on the worker). False if the
 // task couldn't be deleted (an elevated task needs administrator rights).
 bool RemoveStartup();
 
 // This process has administrator rights (elevated token)
 bool IsProcessElevated();
+
+// Exit code of an elevated copy (--elevate=<pid>) that UAC started as another account (a standard
+// user entering an administrator's password): it would use that account's settings and startup
+// task, so it leaves the running instance alone and exits with this code
+inline constexpr unsigned long kExitElevatedOtherAccount = 4;
 
 // GONHANH_TEST_INPUT=1 (test scripts): the startup task and Run entry are left alone and a
 // normal start doesn't hand over to the elevated task

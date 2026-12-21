@@ -159,6 +159,7 @@ void TextInjector::Inject(int backspaceCount, const uint32_t* chars, uint8_t cha
     job.chars.assign(chars, chars + charCount);
     job.method = detection.method;
     job.timing = detection.timing;
+    job.prefixOutsidePageOnly = detection.prefixOutsidePageOnly;
     job.generation = generation_.load(std::memory_order_acquire);
     Enqueue(std::move(job));
 }
@@ -237,7 +238,10 @@ void TextInjector::Run(const Job& job) {
 
     const InjectionTiming& t = job.timing;
     int backspaces = job.backspaces;
-    if (backspaces > 0 && job.method == InjectionMethod::EmptyCharPrefix) {
+    if (backspaces > 0 && job.method == InjectionMethod::EmptyCharPrefix &&
+        (!job.prefixOutsidePageOnly || !AppCompat::FocusInWebPageWithin(150))) {
+        // The page query calls into the browser and can take a while: focus may have moved meanwhile
+        if (cancelled()) return;
         // Replaces a selected autocomplete suggestion (address bars); one more Backspace removes it
         const uint32_t emptyChar = 0x202F;
         AppendText(inputs, &emptyChar, 1);
@@ -358,7 +362,40 @@ bool KeyboardHook::Install() {
     return hook_ != nullptr;
 }
 
+void KeyboardHook::SetHotkey(uint32_t hotkey) {
+    hotkey_.store(hotkey, std::memory_order_relaxed);
+    // The keyboard hook doesn't see the mouse: a modifier-only hotkey such as Ctrl+Shift would
+    // fire after Ctrl+Shift+click (extend a selection). Watch mouse buttons only while one is set.
+    const bool wantMouse = hotkey::Vk(hotkey) == 0;
+    if (wantMouse && !mouseHook_) {
+        mouseHook_ = SetWindowsHookEx(WH_MOUSE_LL, LowLevelMouseProc, GetModuleHandle(NULL), 0);
+    } else if (!wantMouse && mouseHook_) {
+        UnhookWindowsHookEx(mouseHook_);
+        mouseHook_ = nullptr;
+    }
+}
+
+LRESULT CALLBACK KeyboardHook::LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION && g_instance) {
+        switch (wParam) {
+            case WM_LBUTTONDOWN:
+            case WM_RBUTTONDOWN:
+            case WM_MBUTTONDOWN:
+            case WM_XBUTTONDOWN:
+            case WM_MOUSEWHEEL:
+            case WM_MOUSEHWHEEL:
+                g_instance->tapClean_ = false;  // Same thread as the keyboard hook
+                break;
+        }
+    }
+    return CallNextHookEx(NULL, nCode, wParam, lParam);
+}
+
 void KeyboardHook::Uninstall() {
+    if (mouseHook_) {
+        UnhookWindowsHookEx(mouseHook_);
+        mouseHook_ = nullptr;
+    }
     if (hook_) {
         UnhookWindowsHookEx(hook_);
         hook_ = nullptr;
@@ -369,19 +406,27 @@ void KeyboardHook::Uninstall() {
     }
 }
 
-void KeyboardHook::TrackModifiers(const KBDLLHOOKSTRUCT& kb, bool keyDown) {
-    uint8_t bit = 0;
-    switch (kb.vkCode) {
-        case VK_LSHIFT: bit = kLShift; break;
-        case VK_RSHIFT: bit = kRShift; break;
-        case VK_LCONTROL: bit = kLCtrl; break;
-        case VK_RCONTROL: bit = kRCtrl; break;
-        case VK_LMENU: bit = kLAlt; break;
-        case VK_RMENU: bit = kRAlt; break;
-        case VK_LWIN: bit = kLWin; break;
-        case VK_RWIN: bit = kRWin; break;
-        default: return;
+uint8_t KeyboardHook::ModifierBit(DWORD vk) {
+    switch (vk) {
+        // Physical keys always come with a side; another tool may inject the generic code
+        case VK_SHIFT:
+        case VK_LSHIFT: return kLShift;
+        case VK_RSHIFT: return kRShift;
+        case VK_CONTROL:
+        case VK_LCONTROL: return kLCtrl;
+        case VK_RCONTROL: return kRCtrl;
+        case VK_MENU:
+        case VK_LMENU: return kLAlt;
+        case VK_RMENU: return kRAlt;
+        case VK_LWIN: return kLWin;
+        case VK_RWIN: return kRWin;
+        default: return 0;
     }
+}
+
+void KeyboardHook::TrackModifiers(const KBDLLHOOKSTRUCT& kb, bool keyDown) {
+    const uint8_t bit = ModifierBit(kb.vkCode);
+    if (!bit) return;
     if (keyDown) {
         modifiers_ |= bit;
     } else {
@@ -400,6 +445,7 @@ uint32_t KeyboardHook::CurrentMods() const {
 
 void KeyboardHook::StartRecording(HWND hwnd) {
     recordPeak_ = 0;
+    recordHeld_ = modifiers_;  // Same thread as the hook (the UI thread installed it)
     recordHwnd_.store(hwnd, std::memory_order_release);
 }
 
@@ -410,7 +456,9 @@ void KeyboardHook::RecordKey(HWND target, DWORD vk, bool keyDown, bool isModifie
     uint32_t combo = 0;
     if (keyDown) {
         if (isModifier) {
-            recordPeak_ |= mods;
+            // The largest set held at one time, not the union of everything pressed: holding
+            // Ctrl while tapping Shift, then Alt, must not record Ctrl+Alt+Shift
+            if (hotkey::ModCount(mods) > hotkey::ModCount(recordPeak_)) recordPeak_ = mods;
             return;
         }
         if (vk == VK_ESCAPE && mods == 0) {
@@ -456,14 +504,29 @@ LRESULT CALLBACK KeyboardHook::LowLevelKeyboardProc(int nCode, WPARAM wParam, LP
 
     auto* kb = reinterpret_cast<KBDLLHOOKSTRUCT*>(lParam);
 
-    // Ignore injected events: always our own output and replays (prevents loops), and other
-    // software's unless test mode is on
-    if (!g_instance ||
-        ((kb->flags & LLKHF_INJECTED) && (kb->dwExtraInfo == kSelfInjectTag || !g_acceptForeignInjected))) {
-        return CallNextHookEx(NULL, nCode, wParam, lParam);
-    }
-
+    if (!g_instance) return CallNextHookEx(NULL, nCode, wParam, lParam);
     const bool keyDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+
+    // Ignore injected events: always our own output and replays (prevents loops), and other
+    // software's unless test mode is on. A modifier another tool injects (CapsLock remapped to
+    // Ctrl by PowerToys or AutoHotkey) still changes what the next physical key means, so the
+    // tracked state follows it: remapped Ctrl+S after "a" must stay Save, not become "á".
+    if (kb->flags & LLKHF_INJECTED) {
+        const bool ours = kb->dwExtraInfo == kSelfInjectTag;
+        if (ours || !g_acceptForeignInjected) {
+            if (!ours) {
+                g_instance->TrackModifiers(*kb, keyDown);  // Ours were tracked when typed
+                // Paced output still being sent: the modifier must wait behind it like a
+                // physical one, or the remaining Backspaces go out as Ctrl+Backspace (whole words)
+                TextInjector& injector = TextInjector::Instance();
+                if (hotkey::IsModifierVk(kb->vkCode) && injector.Busy()) {
+                    injector.ReplayKey(*kb, !keyDown);
+                    return 1;
+                }
+            }
+            return CallNextHookEx(NULL, nCode, wParam, lParam);
+        }
+    }
     const uint32_t modsBefore = g_instance->CurrentMods();
     g_instance->TrackModifiers(*kb, keyDown);
     const uint32_t mods = g_instance->CurrentMods();
@@ -472,22 +535,29 @@ LRESULT CALLBACK KeyboardHook::LowLevelKeyboardProc(int nCode, WPARAM wParam, LP
     // Settings is recording a new toggle hotkey: the keys go to it, not to the app
     if (HWND target = g_instance->recordHwnd_.load(std::memory_order_acquire)) {
         g_instance->RecordKey(target, kb->vkCode, keyDown, isModifier, mods);
+        // A modifier already held when recording began (Shift+Enter on the hotkey row): the app
+        // got its key-down, so let its key-up through or Windows keeps it pressed afterwards
+        const uint8_t bit = ModifierBit(kb->vkCode);
+        if (!keyDown && bit && (g_instance->recordHeld_ & bit)) {
+            g_instance->recordHeld_ &= static_cast<uint8_t>(~bit);
+            return CallNextHookEx(NULL, nCode, wParam, lParam);
+        }
+        if (keyDown && bit) g_instance->recordHeld_ &= static_cast<uint8_t>(~bit);  // Pressed again: swallowed
         return 1;
     }
 
-    // Modifier-only hotkey (e.g. Ctrl+Shift): fires when one of its keys is released after they
-    // were all held together with no other key in between. The keys themselves pass through.
+    // Modifier-only hotkey (e.g. Ctrl+Shift): fires when one of its keys is released while they
+    // are all held together, with no other key or modifier pressed since all modifiers were up.
+    // The keys themselves pass through.
     const uint32_t hk = g_instance->hotkey_.load(std::memory_order_relaxed);
     if (hotkey::Vk(hk) == 0) {
+        const uint32_t chord = hotkey::Mods(hk);
         if (isModifier && keyDown) {
-            if (modsBefore == 0) {
-                g_instance->tapPeak_ = 0;
-                g_instance->tapClean_ = true;
-            }
-            g_instance->tapPeak_ |= mods;
+            if (modsBefore == 0) g_instance->tapClean_ = true;
+            if (mods & ~chord) g_instance->tapClean_ = false;  // A modifier outside the chord
         } else if (keyDown) {
             g_instance->tapClean_ = false;
-        } else if (isModifier && g_instance->tapClean_ && g_instance->tapPeak_ == hotkey::Mods(hk)) {
+        } else if (isModifier && g_instance->tapClean_ && modsBefore == chord) {
             g_instance->tapClean_ = false;
             g_instance->PostToggle();
         }

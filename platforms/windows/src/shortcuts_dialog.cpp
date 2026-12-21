@@ -1,5 +1,6 @@
 #include "shortcuts_dialog.h"
 #include "fluent_ui.h"
+#include "ime_state.h"
 #include "resource.h"
 #include "settings.h"
 #include "settings_window.h"
@@ -76,6 +77,13 @@ int ShortcutsDialog::S(int logical) const {
 void ShortcutsDialog::Show(HWND owner) {
     if (!hwnd_) Create(owner);
     if (!hwnd_) return;
+
+    // Already open: just bring it forward. Its fields may hold an unsaved addition or edit.
+    if (visible_ && IsWindowVisible(hwnd_)) {
+        if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+        SetForegroundWindow(hwnd_);
+        return;
+    }
 
     // Center over the owner (Settings window) or the current monitor
     RECT wr;
@@ -735,6 +743,18 @@ a11y::Item ShortcutsDialog::GetItem(int index) {
     return item;
 }
 
+uint64_t ShortcutsDialog::ItemKey(int index) {
+    auto targets = FocusTargets();
+    if (index < 0 || index >= static_cast<int>(targets.size())) return 0;
+    const HitResult& t = targets[index];
+    const int kind = static_cast<int>(t.kind);
+    // A row's controls follow its shortcut when another one is added or deleted
+    if (t.kind == Hit::Toggle || t.kind == Hit::Row || t.kind == Hit::Delete) {
+        return a11y::KeyOf(kind, List()[t.index].trigger);
+    }
+    return a11y::KeyOf(kind, t.index);
+}
+
 int ShortcutsDialog::FocusedItem() {
     auto targets = FocusTargets();
     for (size_t i = 0; i < targets.size(); i++) {
@@ -913,6 +933,12 @@ LRESULT CALLBACK ShortcutsDialog::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 d->focus_ = hit;
                 d->showFocus_ = false;  // The ring is for keyboard use
                 d->Activate(hit);
+                // Screen readers follow a clicked switch too
+                const int index = hit.kind == Hit::Toggle && GetFocus() == hwnd ? d->FocusedItem() : -1;
+                if (index >= 0) {
+                    a11y::NotifyFocus(hwnd, index);
+                    a11y::NotifyToggled(hwnd, index, List()[hit.index].enabled);
+                }
             }
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -965,6 +991,11 @@ LRESULT CALLBACK ShortcutsDialog::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
 
         case WM_GETOBJECT:
             return a11y::OnGetObject(hwnd, wParam, lParam, d);
+
+        case WM_ACTIVATE:
+            // Text still being sent to the previous app must not land in these fields
+            if (LOWORD(wParam) != WA_INACTIVE) OwnWindowActivated();
+            break;
 
         case WM_SETFOCUS:
             if (!d->showFocus_) SetFocus(d->triggerEdit_);  // Activated by the mouse or Alt+Tab: type right away
